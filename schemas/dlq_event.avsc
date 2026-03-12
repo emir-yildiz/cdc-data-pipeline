@@ -1,0 +1,59 @@
+{
+  "type": "record",
+  "name": "DLQEvent",
+  "namespace": "com.cdc.dlq",
+  "doc": "İşlenemeyen mesajların Dead Letter Queue şeması. Hata ayıklama için orijinal mesaj ve hata bilgisi saklanır.",
+  "fields": [
+    {
+      "name": "original_topic",
+      "type": "string",
+      "doc": "Mesajın geldiği orijinal topic"
+    },
+    {
+      "name": "original_partition",
+      "type": "int",
+      "doc": "Mesajın geldiği partition"
+    },
+    {
+      "name": "original_offset",
+      "type": "long",
+      "doc": "Mesajın orijinal offset değeri"
+    },
+    {
+      "name": "original_key",
+      "type": ["null", "bytes"],
+      "default": null,
+      "doc": "Orijinal mesaj key'i (binary)"
+    },
+    {
+      "name": "original_value",
+      "type": ["null", "bytes"],
+      "default": null,
+      "doc": "Orijinal mesaj value'su (binary, Avro encoded)"
+    },
+    {
+      "name": "error_message",
+      "type": "string",
+      "doc": "Hatanın açıklaması"
+    },
+    {
+      "name": "error_type",
+      "type": "string",
+      "doc": "Hata tipi: validation_error, deserialization_error, processing_error"
+    },
+    {
+      "name": "failed_at",
+      "type": {
+        "type": "long",
+        "logicalType": "timestamp-millis"
+      },
+      "doc": "Hatanın oluştuğu zaman"
+    },
+    {
+      "name": "retry_count",
+      "type": "int",
+      "default": 0,
+      "doc": "Kaç kez yeniden denendiği"
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+# Consumer servisi için Python bağımlılıkları
+# Her paketin neden gerekli olduğu açıklanmıştır
+
+# Kafka client - async Kafka consumer için
+confluent-kafka==2.3.0
+
+# Avro serializasyon/deserializasyon + Schema Registry entegrasyonu
+fastavro==1.9.2
+
+# Schema Registry client - Avro şemalarını registry'den çeker
+confluent-kafka[avro]==2.3.0
+requests==2.31.0
+
+# FastAPI - /health, /ready, /metrics endpoint'leri için
+fastapi==0.104.1
+uvicorn[standard]==0.24.0
+
+# Pydantic v2 - Mesaj validasyonu için
+pydantic==2.5.0
+pydantic-settings==2.1.0
+
+# Elasticsearch client
+elasticsearch[async]==8.11.0
+
+# Prometheus metrikler - consumer lag, işlenen mesaj sayısı vb.
+prometheus-client==0.19.0
+
+# Async HTTP client (Elasticsearch için)
+aiohttp==3.9.1
+
+# Logging yapılandırması için
+python-json-logger==2.0.7

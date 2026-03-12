@@ -1,0 +1,16 @@
+# Producer servisi bağımlılıkları
+# PostgreSQL'e veri yazarak CDC flow'unu test etmek için kullanılır
+
+# Async PostgreSQL driver
+asyncpg==0.29.0
+
+# FastAPI ve server
+fastapi==0.104.1
+uvicorn[standard]==0.24.0
+
+# Pydantic
+pydantic==2.5.0
+pydantic-settings==2.1.0
+
+# Logging
+python-json-logger==2.0.7

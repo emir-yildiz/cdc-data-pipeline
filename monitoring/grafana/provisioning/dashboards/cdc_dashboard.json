@@ -1,0 +1,144 @@
+{
+  "title": "CDC Pipeline Dashboard",
+  "uid": "cdc-pipeline",
+  "version": 1,
+  "schemaVersion": 36,
+  "refresh": "10s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Consumer Durumu",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "cdc_consumer_running",
+          "legendFormat": "Durum"
+        }
+      ],
+      "options": {
+        "colorMode": "background",
+        "thresholds": {
+          "steps": [
+            { "color": "red", "value": 0 },
+            { "color": "green", "value": 1 }
+          ]
+        }
+      }
+    },
+    {
+      "id": 2,
+      "title": "Toplam İşlenen Mesaj",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum(cdc_messages_consumed_total)",
+          "legendFormat": "Toplam"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Queue Boyutu",
+      "type": "gauge",
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "targets": [
+        {
+          "expr": "cdc_queue_size",
+          "legendFormat": "Queue"
+        }
+      ],
+      "options": {
+        "maxValue": 100
+      }
+    },
+    {
+      "id": 4,
+      "title": "DLQ Mesaj Sayısı",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "cdc_dlq_messages_total",
+          "legendFormat": "DLQ"
+        }
+      ],
+      "options": {
+        "colorMode": "background",
+        "thresholds": {
+          "steps": [
+            { "color": "green", "value": 0 },
+            { "color": "yellow", "value": 1 },
+            { "color": "red", "value": 10 }
+          ]
+        }
+      }
+    },
+    {
+      "id": 5,
+      "title": "Mesaj İşleme Hızı (msg/s)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [
+        {
+          "expr": "rate(cdc_messages_consumed_total[1m])",
+          "legendFormat": "{{operation}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Elasticsearch Yazma Süresi (p95)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, rate(cdc_elasticsearch_batch_duration_seconds_bucket[5m]))",
+          "legendFormat": "p95"
+        },
+        {
+          "expr": "histogram_quantile(0.50, rate(cdc_elasticsearch_batch_duration_seconds_bucket[5m]))",
+          "legendFormat": "p50 (median)"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Hata Dağılımı",
+      "type": "piechart",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 12 },
+      "targets": [
+        {
+          "expr": "sum by (error_type) (cdc_messages_failed_total)",
+          "legendFormat": "{{error_type}}"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Operasyon Dağılımı (CREATE/UPDATE/DELETE)",
+      "type": "piechart",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 12 },
+      "targets": [
+        {
+          "expr": "sum by (operation) (cdc_messages_consumed_total)",
+          "legendFormat": "{{operation}}"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Queue Boyutu (zaman serisi)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 12 },
+      "targets": [
+        {
+          "expr": "cdc_queue_size",
+          "legendFormat": "Anlık Queue"
+        }
+      ]
+    }
+  ]
+}

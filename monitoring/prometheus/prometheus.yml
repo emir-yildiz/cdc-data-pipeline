@@ -1,0 +1,33 @@
+# prometheus.yml — Prometheus Konfigürasyonu
+# =============================================
+# Prometheus hangi servislerden metrik toplayacağını buradan öğrenir.
+# Her "job" bir servis grubudur, "targets" scrape edilecek adresleri listeler.
+
+global:
+  # Her 15 saniyede bir metrik topla
+  scrape_interval: 15s
+  # Metrik etiketleri için varsayılan değerler
+  evaluation_interval: 15s
+
+scrape_configs:
+
+  # Consumer servisinden metrik topla
+  - job_name: "cdc-consumer"
+    static_configs:
+      - targets: ["consumer:8000"]
+    # Endpoint path (varsayılan /metrics'i override etmiyoruz)
+    metrics_path: /metrics
+    # Scrape timeout
+    scrape_timeout: 10s
+
+  # Producer servisinden de metrik toplayabiliriz
+  - job_name: "cdc-producer"
+    static_configs:
+      - targets: ["producer:8001"]
+    metrics_path: /metrics
+    scrape_timeout: 10s
+
+  # Prometheus kendini de izler
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]

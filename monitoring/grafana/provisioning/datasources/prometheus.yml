@@ -1,0 +1,15 @@
+# Grafana Datasource Provisioning
+# Bu dosya Grafana başladığında otomatik Prometheus datasource'u tanımlar.
+# Manuel olarak UI'dan eklemeye gerek kalmaz.
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true
+    jsonData:
+      timeInterval: "15s"
