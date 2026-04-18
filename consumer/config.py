@@ -70,7 +70,8 @@ class Settings(BaseSettings):
         default=2.0,
         description="Batch dolmasa bile bu süre sonunda flush edilir"
     )
-
+    product_event_schema_path: str = "schemas/product_event.avsc"
+    dlq_event_schema_path: str = "schemas/dlq_event.avsc"
     # ─── Uygulama Ayarları ────────────────────────────────────────
     log_level: str = Field(default="INFO")
     app_port: int = Field(default=8000, description="FastAPI port")

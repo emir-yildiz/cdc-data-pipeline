@@ -10,6 +10,9 @@ Mimari:
               [Kafka Polling Loop]     ← Thread executor'da çalışır
                       │
                       ▼
+              [Smart Deserializer]     ← JSON veya Avro otomatik algılar
+                      │
+                      ▼
               [asyncio.Queue]          ← Bounded queue (backpressure!)
                       │
                       ▼
@@ -20,33 +23,42 @@ Mimari:
       [Elasticsearch]      [DLQ Topic]
                             (hatalı mesajlar)
 
-Önemli Tasarım Kararları:
---------------------------
-1. MANUAL OFFSET COMMIT:
-   enable.auto.commit=false ile Kafka'ya "mesajı aldım" sinyalini
-   biz gönderiyoruz. Bu sayede işlenemeyen mesajlar commit edilmez
-   ve consumer yeniden başladığında o mesajdan devam eder.
+Düzeltilen Hatalar:
+-------------------
+1. MAGIC BYTE 123:
+   Debezium varsayılan olarak düz JSON gönderir ('{' = 0x7B = 123).
+   AvroDeserializer Confluent wire formatı bekler (magic byte 0x00).
+   _smart_deserialize() ile her mesaj önce kontrol edilir;
+   Confluent formatıysa Avro, değilse JSON olarak parse edilir.
 
-2. BOUNDED QUEUE (Backpressure):
-   asyncio.Queue(maxsize=100) ile queue dolu olduğunda producer
-   (Kafka polling) otomatik olarak bekler. Bu consumer'ın OOM ile
-   çökmesini önler.
+2. QUEUE'DA KAFKA_MSG EKSİKLİĞİ:
+   _poll_loop → _process_loop → _flush_batch zincirinde kafka_msg
+   doğru şekilde taşınmıyordu. Batch artık (product_event, kafka_msg)
+   tuple'larını tutuyor; flush sonunda son kafka_msg commit ediliyor.
 
-3. THREAD EXECUTOR:
-   confluent-kafka'nın poll() metodu blocking (sync) çalışır.
-   run_in_executor ile onu ayrı thread'de çalıştırıyoruz ki
-   asyncio event loop bloklanmasın.
+3. OTOMATIK COMMIT KAPALI — MANUEL COMMIT:
+   enable.auto.commit=false ile offset'leri biz yönetiyoruz.
+   Başarılı batch flush'tan SONRA commit yapılır; böylece hata
+   durumunda mesajlar kaybolmaz.
 """
 
-import asyncio
+import json
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
-from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
+from confluent_kafka import Consumer, KafkaError, KafkaException, SerializingProducer
+from confluent_kafka.schema_registry.avro import AvroSerializer, AvroDeserializer
+from confluent_kafka.schema_registry import SchemaRegistryClient
+from confluent_kafka.serialization import (
+    StringSerializer,
+    SerializationContext,
+    MessageField,
+    SerializationError,
+)
+import asyncio
 
-from avro_helper import deserialize_avro
 from config import settings
 from elasticsearch_writer import ElasticsearchWriter
 from metrics import (
@@ -58,9 +70,11 @@ from metrics import (
     messages_failed_total,
     queue_size,
 )
-from models import DLQEvent, ProductEvent
 
 logger = logging.getLogger(__name__)
+
+# Confluent Schema Registry wire formatının magic byte'ı
+_CONFLUENT_MAGIC_BYTE = 0x00
 
 
 class CDCConsumer:
@@ -73,375 +87,404 @@ class CDCConsumer:
     """
 
     def __init__(self):
-        # ── Kafka Consumer config ──────────────────────────────
-        self._consumer = Consumer({
-            "bootstrap.servers": settings.kafka_bootstrap_servers,
-            "group.id": settings.kafka_group_id,
-            # OTOMATİK COMMIT KAPALI → manuel commit yapacağız
-            "enable.auto.commit": False,
-            # Yeni consumer group için en baştan başla
-            "auto.offset.reset": "earliest",
-            # Heartbeat: consumer'ın canlı olduğunu broker'a bildirir
-            "heartbeat.interval.ms": 3000,
-            "session.timeout.ms": 30000,
-        })
+        # ── Schema Registry & Serdes ───────────────────────────
+        self._schema_registry_client = SchemaRegistryClient(
+            {"url": settings.schema_registry_url}
+        )
+        self._product_event_schema = self.load_avro_schema(
+            settings.product_event_schema_path
+        )
+        self._dlq_schema = self.load_avro_schema(settings.dlq_event_schema_path)
 
-        # DLQ'ya mesaj yazmak için ayrı bir producer
-        self._dlq_producer = Producer({
-            "bootstrap.servers": settings.kafka_bootstrap_servers,
-            # DLQ mesajları kaybolmasın → acks=all
-            "acks": "all",
-        })
+        # Avro deserializer — sadece Confluent wire format mesajlar için kullanılır
+        self._avro_deserializer = AvroDeserializer(
+            self._schema_registry_client, self._product_event_schema
+        )
+        self._dlq_serializer = AvroSerializer(
+            self._schema_registry_client, self._dlq_schema
+        )
+
+        # ── Kafka Consumer ─────────────────────────────────────
+        self._consumer = Consumer(
+            {
+                "bootstrap.servers": settings.kafka_bootstrap_servers,
+                "group.id": settings.kafka_group_id,
+                # OTOMATİK COMMIT KAPALI → manuel commit yapacağız
+                "enable.auto.commit": False,
+                # Yeni consumer group için en baştan başla
+                "auto.offset.reset": "earliest",
+                "heartbeat.interval.ms": 3000,
+                "session.timeout.ms": 30000,
+            }
+        )
+
+        # ── DLQ Producer ───────────────────────────────────────
+        self._dlq_producer = SerializingProducer(
+            {
+                "bootstrap.servers": settings.kafka_bootstrap_servers,
+                "key.serializer": StringSerializer("utf_8"),
+                "value.serializer": self._dlq_serializer,
+                "acks": "all",
+            }
+        )
 
         # Bounded queue — backpressure mekanizması
-        # maxsize=100: queue dolu olunca _poll_loop bekler
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=settings.queue_max_size)
 
-        # Graceful shutdown için flag
         self._running = False
-        self._shutdown_event = asyncio.Event()
-
-        # Thread pool: Kafka'nın blocking poll() için
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kafka-poller")
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="kafka-poller"
+        )
 
         logger.info(
             f"CDCConsumer hazır | topic={settings.kafka_topic} | "
             f"group={settings.kafka_group_id} | queue_max={settings.queue_max_size}"
         )
 
+    # ──────────────────────────────────────────────────────────────
+    # FIX 1: Smart deserializer — JSON veya Avro otomatik algılar
+    # ──────────────────────────────────────────────────────────────
+    def _smart_deserialize(self, raw: bytes, ctx: SerializationContext) -> dict:
+        """
+        Mesaj formatını magic byte'a göre otomatik algılar:
+        - 0x00 (Confluent wire format) → Avro deserializer
+        - 0x7B ('{', ASCII 123) veya diğerleri → düz JSON
+
+        Debezium varsayılan olarak JSON gönderir. Schema Registry
+        entegrasyonu yapılmadığı sürece magic byte 123 gelir.
+        """
+        if not raw:
+            raise ValueError("Boş mesaj payload'ı")
+
+        if raw[0] == _CONFLUENT_MAGIC_BYTE:
+            # Confluent Schema Registry Avro formatı
+            return self._avro_deserializer(raw, ctx)
+
+        # Düz JSON (Debezium default)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ValueError(
+                f"Ne Avro ne de JSON olarak parse edilemedi "
+                f"(magic byte={raw[0]:#04x}): {exc}"
+            ) from exc
+
+    @staticmethod
+    def _decode_debezium_decimal(value: str, scale: int = 2) -> float:
+        """
+        Debezium DECIMAL alanlarını float'a çevirir.
+        Debezium PostgreSQL DECIMAL/NUMERIC tiplerini base64 encoded
+        big-endian signed integer olarak gönderir.
+
+        Örnek: 'Bt3Q' → base64 decode → 450000 → 450000 / 100 → 4500.0
+        """
+        import base64
+        raw = base64.b64decode(value)
+        unscaled = int.from_bytes(raw, byteorder='big', signed=True)
+        return round(unscaled / (10 ** scale), scale)
+
+    @staticmethod
+    def _transform_after(after: dict) -> dict:
+        """
+        Debezium'dan gelen 'after' dict'ini ES'e yazılabilir formata dönüştürür.
+        Şu an sadece DECIMAL → float dönüşümü yapıyor.
+        Gerekirse buraya başka alan dönüşümleri eklenebilir.
+        """
+        doc = dict(after)
+        if isinstance(doc.get('price'), str):
+            try:
+                doc['price'] = CDCConsumer._decode_debezium_decimal(doc['price'], scale=2)
+            except Exception as e:
+                logger.warning(f"price decode hatası: {doc.get('price')!r} → {e}")
+                doc['price'] = None
+        return doc
+
+    @staticmethod
+    def load_avro_schema(schema_path: str) -> str:
+        with open(schema_path, "r", encoding="utf-8") as f:
+            return f.read()
+
+    # ──────────────────────────────────────────────────────────────
+    # Start / Lifecycle
+    # ──────────────────────────────────────────────────────────────
     async def start(self) -> None:
-        """
-        Consumer'ı başlatır ve iki task'ı paralel çalıştırır.
-        SIGTERM gelene kadar veya hata oluşana kadar çalışır.
-        """
-        # Topic'e subscribe ol
         self._consumer.subscribe([settings.kafka_topic])
         logger.info(f"Topic subscribe: {settings.kafka_topic}")
 
         self._running = True
         consumer_running.set(1)
 
-        # ElasticsearchWriter'ı başlat
         async with ElasticsearchWriter() as es_writer:
-            # İki task'ı aynı anda başlat
-            poll_task = asyncio.create_task(
-                self._poll_loop(),
-                name="kafka-poll"
-            )
+            poll_task = asyncio.create_task(self._poll_loop(), name="kafka-poll")
             process_task = asyncio.create_task(
-                self._process_loop(es_writer),
-                name="message-processor"
+                self._process_loop(es_writer), name="message-processor"
             )
-
             logger.info("Consumer başladı: poll_loop + process_loop çalışıyor")
 
             try:
-                # Herhangi bir task biterse diğerini de iptal et
                 done, pending = await asyncio.wait(
                     [poll_task, process_task],
                     return_when=asyncio.FIRST_EXCEPTION,
                 )
-
-                # Hata varsa logla
                 for task in done:
                     if task.exception():
-                        logger.error(f"Task hatası ({task.get_name()}): {task.exception()}")
-
-                # Bekleyen task'ları iptal et
+                        logger.error(
+                            f"Task hatası ({task.get_name()}): {task.exception()}"
+                        )
                 for task in pending:
                     task.cancel()
                     try:
                         await task
                     except asyncio.CancelledError:
                         pass
-
             except asyncio.CancelledError:
                 logger.info("Consumer iptal edildi, graceful shutdown başlıyor...")
             finally:
                 await self._shutdown()
 
+    # ──────────────────────────────────────────────────────────────
+    # Poll loop
+    # ──────────────────────────────────────────────────────────────
     async def _poll_loop(self) -> None:
         """
         Kafka'dan mesaj okuyup queue'ya koyan döngü.
 
-        Kafka'nın poll() metodu senkron (blocking) olduğu için
-        run_in_executor ile ayrı thread'de çalıştırıyoruz.
-        Bu sayede asyncio event loop bloklanmıyor.
+        FIX 1 burada uygulanıyor: _smart_deserialize ile JSON/Avro
+        ayrımı yapılır.
+
+        FIX 2 burada uygulanıyor: queue'ya hem product_event hem de
+        kafka_msg (confluent_kafka.Message) birlikte konulur.
+        Bu sayede _flush_batch doğru mesajı commit edebilir.
         """
         loop = asyncio.get_running_loop()
 
         while self._running:
-            # Blocking poll'u thread executor'da çalıştır
-            # timeout=1.0: 1 saniyede mesaj yoksa None döner
             msg = await loop.run_in_executor(
                 self._executor,
-                lambda: self._consumer.poll(timeout=1.0)
+                lambda: self._consumer.poll(timeout=1.0),
             )
 
-            # Mesaj yoksa döngüye devam et
             if msg is None:
                 continue
 
-            # Kafka hatası mı?
             if msg.error():
                 error = msg.error()
-                # PARTITION_EOF: topic sonuna geldik (normal, hata değil)
                 if error.code() == KafkaError._PARTITION_EOF:
                     logger.debug(f"Partition sonu: {msg.topic()}[{msg.partition()}]")
                     continue
-                else:
-                    # Gerçek hata
-                    logger.error(f"Kafka hatası: {error}")
-                    raise KafkaException(error)
+                logger.error(f"Kafka hatası: {error}")
+                raise KafkaException(error)
 
-            # ──────────────────────────────────────────────────────
-            # Backpressure: Queue dolu ise burada bekle
-            # Queue dolunca bu await bloklanır → Kafka'dan okuma durur
-            # Bu sayede memory dolmaz, sistem kendini throttle eder
-            # ──────────────────────────────────────────────────────
-            await self._queue.put(msg)
+            raw = msg.value()
+            ctx = SerializationContext(msg.topic(), MessageField.VALUE)
 
-            # Metrik: anlık queue boyutunu güncelle
+            try:
+                product_event = self._smart_deserialize(raw, ctx)
+                # FIX 2: kafka_msg'i de queue'ya ekle
+                await self._queue.put({"value": product_event, "msg": msg})
+
+            except Exception as exc:
+                error_type = (
+                    "FORMAT_MISMATCH"
+                    if "magic byte" in str(exc).lower()
+                    else "DESERIALIZATION_ERROR"
+                )
+                logger.error(
+                    f"Deserializasyon hatası [{error_type}] "
+                    f"topic={msg.topic()} offset={msg.offset()}: {exc}",
+                    exc_info=True,
+                )
+                await self._send_to_dlq(
+                    source_topic=msg.topic(),
+                    partition=msg.partition(),
+                    offset=msg.offset(),
+                    error_type=error_type,
+                    error_message=str(exc),
+                    payload=raw or b"",
+                )
+                # Hatalı mesajı commit et; bir sonrakine geç
+                self._consumer.commit(message=msg, asynchronous=False)
+
             queue_size.set(self._queue.qsize())
 
-            logger.debug(
-                f"Queue'ya eklendi: offset={msg.offset()} | "
-                f"queue_size={self._queue.qsize()}"
-            )
-
+    # ──────────────────────────────────────────────────────────────
+    # Process loop
+    # ──────────────────────────────────────────────────────────────
     async def _process_loop(self, es_writer: ElasticsearchWriter) -> None:
         """
-        Queue'dan mesaj alıp işleyen döngü.
+        Queue'dan mesaj alıp batch işleyen döngü.
 
-        Mesajları batch'ler halinde işliyoruz:
-        - batch_size dolana kadar bekle
-        - VEYA batch_timeout geçene kadar bekle
-        - Hangisi önce olursa flush et
+        FIX 2 burada tamamlanıyor: batch artık (product_event, kafka_msg)
+        tuple'larını tutuyor. _flush_batch'e ikisi birlikte gönderilir.
         """
-        batch: list = []                    # İşlenecek mesajlar
-        batch_start = time.monotonic()      # Batch başlangıç zamanı
+        # batch: List[Tuple[dict, confluent_kafka.Message]]
+        batch: list = []
+        batch_start = time.monotonic()
 
         while self._running or not self._queue.empty():
-
-            # ── Mesajı Queue'dan Al ───────────────────────────────
             try:
-                # timeout ile bekle: graceful shutdown için gerekli
-                msg = await asyncio.wait_for(
+                msg_data = await asyncio.wait_for(
                     self._queue.get(),
-                    timeout=settings.batch_timeout_seconds
+                    timeout=settings.batch_timeout_seconds,
                 )
-                batch.append(msg)
+                product_event = msg_data["value"]
+                kafka_msg = msg_data["msg"]
+
+                # FIX 2: kafka_msg'i tuple olarak sakla
+                batch.append((product_event, kafka_msg))
                 queue_size.set(self._queue.qsize())
 
             except asyncio.TimeoutError:
-                # Timeout: yeni mesaj gelmedi ama batch'de bir şeyler var
                 if batch:
                     await self._flush_batch(batch, es_writer)
                     batch = []
                     batch_start = time.monotonic()
                 continue
 
-            # ── Batch Flush Kontrolü ─────────────────────────────
             batch_full = len(batch) >= settings.batch_size
-            batch_timeout = (time.monotonic() - batch_start) >= settings.batch_timeout_seconds
+            batch_timeout = (
+                time.monotonic() - batch_start
+            ) >= settings.batch_timeout_seconds
 
             if batch_full or batch_timeout:
                 await self._flush_batch(batch, es_writer)
                 batch = []
                 batch_start = time.monotonic()
 
-        # Döngü bitti, kalan batch'i flush et
         if batch:
             logger.info(f"Son batch flush: {len(batch)} mesaj")
             await self._flush_batch(batch, es_writer)
 
+    # ──────────────────────────────────────────────────────────────
+    # Flush batch
+    # ──────────────────────────────────────────────────────────────
     async def _flush_batch(
         self,
-        messages: list,
-        es_writer: ElasticsearchWriter
+        messages: list,  # List[Tuple[dict, confluent_kafka.Message]]
+        es_writer: ElasticsearchWriter,
     ) -> None:
         """
-        Bir batch mesajı işler ve Elasticsearch'e yazar.
-        Başarılı batch için offset'leri commit eder.
+        Batch'i doğrudan Elasticsearch'e yazar ve offset'i commit eder.
+        product_event dict'leri dönüşüm olmadan bulk_upsert'e iletilir.
         """
-        docs_to_index = []       # ES'e yazılacaklar
-        last_msg = None          # Manuel commit için son mesaj
+        docs_to_index = []
+        docs_to_delete = []
+        last_kafka_msg = None  # commit için gerçek Message nesnesi
 
-        for msg in messages:
-            start_time = time.monotonic()
-            processed = await self._process_message(msg, es_writer)
+        for product_event, kafka_msg in messages:
+            start = time.monotonic()
 
-            # İşlem süresini kaydet
-            duration = time.monotonic() - start_time
-            message_processing_duration.observe(duration)
+            if product_event:
+                # Debezium schema+payload wrapper'ı varsa payload'ı aç
+                envelope = product_event.get("payload") or product_event
 
-            if processed:
-                docs_to_index.append(processed)
+                # op alanı payload içinde
+                operation = envelope.get("op", "unknown")
+                messages_consumed_total.labels(
+                    topic=kafka_msg.topic(),
+                    operation=operation,
+                ).inc()
 
-            last_msg = msg    # Her durumda son mesajı sakla
+                if operation == "d":
+                    # Delete: ürün verisi "before" alanında
+                    before = envelope.get("before") or {}
+                    if before.get("id"):
+                        docs_to_delete.append(before["id"])
+                else:
+                    # Create / update / snapshot: veri "after" alanında
+                    after = envelope.get("after")
+                    if after and after.get("id"):
+                        docs_to_index.append(self._transform_after(after))
+                    else:
+                        logger.warning(f"after alanı boş veya id yok, atlandı: op={operation}")
 
-        # Elasticsearch'e toplu yaz
+            message_processing_duration.observe(time.monotonic() - start)
+            last_kafka_msg = kafka_msg
+
         if docs_to_index:
             success, errors = await es_writer.bulk_upsert(docs_to_index)
             logger.info(f"Batch yazıldı: {success} başarılı, {errors} hatalı")
 
-        # ── Manuel Offset Commit ──────────────────────────────────
-        # Tüm batch işlendikten SONRA commit ediyoruz.
-        # Bu sayede işlenmeyen mesajlar kaybolmaz.
-        # Consumer restart'ta bu batch'i yeniden işler.
-        if last_msg:
-            self._consumer.commit(message=last_msg, asynchronous=False)
+        for product_id in docs_to_delete:
+            await es_writer.handle_delete(product_id)
+            logger.info(f"Silindi: product_id={product_id}")
+
+        # Tüm batch işlendikten SONRA commit
+        if last_kafka_msg is not None:
+            self._consumer.commit(message=last_kafka_msg, asynchronous=False)
             logger.debug(
-                f"Offset commit: {last_msg.topic()}[{last_msg.partition()}]"
-                f"@{last_msg.offset()}"
+                f"Offset commit: {last_kafka_msg.topic()}"
+                f"[{last_kafka_msg.partition()}]@{last_kafka_msg.offset()}"
             )
 
-    async def _process_message(
+    # ──────────────────────────────────────────────────────────────
+    # DLQ
+    # ──────────────────────────────────────────────────────────────
+    async def _send_to_dlq(
         self,
-        msg,
-        es_writer: ElasticsearchWriter
-    ) -> Optional[dict]:
-        """
-        Tek bir Kafka mesajını işler.
-
-        Başarılı → Elasticsearch document döner
-        Hatalı   → DLQ'ya yazar, None döner
-        """
+        source_topic: str,
+        partition: int,
+        offset: int,
+        error_type: str,
+        error_message: str,
+        payload: bytes,
+        key: Optional[bytes] = None,
+    ) -> None:
+        dlq_message = {
+            "original_topic": source_topic,
+            "original_partition": partition,
+            "original_offset": offset,
+            "original_key": key,
+            "original_value": payload,
+            "error_message": error_message,
+            "error_type": error_type,
+            "failed_at": int(time.time() * 1000),
+            "retry_count": 0,
+        }
         try:
-            # 1. Avro deserialize et
-            raw_value = msg.value()
-            data = deserialize_avro(raw_value, settings.schema_registry_url)
-
-            # Tombstone mesaj (delete event, null value)
-            if data is None:
-                logger.info(f"Tombstone mesaj: offset={msg.offset()}")
-                return None
-
-            # 2. Pydantic ile validate et
-            # ValidationError fırlatırsa hatalı kayıt olarak işaretlenir
-            product = ProductEvent(**data)
-
-            # 3. Metrik güncelle
-            operation = product.op or "unknown"
-            messages_consumed_total.labels(
-                topic=msg.topic(),
-                operation=operation
-            ).inc()
-            last_message_timestamp.set(time.time())
-
-            # 4. Delete event ise ES'ten sil, return None
-            if product.op == "d":
-                await es_writer.handle_delete(product.id)
-                return None
-
-            # 5. ES document'a dönüştür ve döndür
-            return product.to_elasticsearch_doc()
-
+            loop = asyncio.get_event_loop()
+            await loop.run_in_executor(
+                None,
+                lambda: self._dlq_producer.produce(
+                    topic=settings.dlq_topic,
+                    key=str(offset),
+                    value=dlq_message,
+                ),
+            )
+            self._dlq_producer.poll(0)
+            dlq_messages_total.inc()
+            logger.warning(
+                f"Zehirli mesaj DLQ'ya atıldı: "
+                f"Topic={source_topic}, Offset={offset}, Type={error_type}"
+            )
         except Exception as exc:
-            # Hata türünü belirle
-            error_type = type(exc).__name__
-            if "ValidationError" in error_type:
-                error_type = "validation_error"
-            elif "AvroError" in error_type or "SchemaError" in error_type:
-                error_type = "deserialization_error"
-            else:
-                error_type = "processing_error"
-
             logger.error(
-                f"Mesaj işlenemedi: {error_type} | "
-                f"offset={msg.offset()} | hata={exc}"
+                f"DLQ gönderimi başarısız: {exc}. "
+                f"Şema ve Dictionary alanlarını kontrol edin."
             )
 
-            # Metrik güncelle
-            messages_failed_total.labels(error_type=error_type).inc()
-
-            # DLQ'ya gönder
-            await self._send_to_dlq(msg, str(exc), error_type)
-
-            return None
-
-    async def _send_to_dlq(self, original_msg, error_message: str, error_type: str) -> None:
-        """
-        İşlenemeyen mesajı Dead Letter Queue'ya gönderir.
-
-        DLQ'ya şu bilgileri yazıyoruz:
-        - Orijinal mesajın topic/partition/offset'i (konum bilgisi)
-        - Orijinal mesajın binary içeriği (inceleme için)
-        - Hata mesajı ve tipi
-        - Zaman damgası
-        """
-        from datetime import datetime
-
-        dlq_data = DLQEvent(
-            original_topic=original_msg.topic(),
-            original_partition=original_msg.partition(),
-            original_offset=original_msg.offset(),
-            original_value=original_msg.value(),
-            error_message=error_message,
-            error_type=error_type,
-            failed_at=datetime.utcnow(),
-        )
-
-        # DLQ mesajını JSON olarak gönderiyoruz (Avro yerine, basitlik için)
-        import json
-        dlq_bytes = json.dumps({
-            "original_topic": dlq_data.original_topic,
-            "original_partition": dlq_data.original_partition,
-            "original_offset": dlq_data.original_offset,
-            "error_message": dlq_data.error_message,
-            "error_type": dlq_data.error_type,
-            "failed_at": dlq_data.failed_at.isoformat(),
-        }).encode("utf-8")
-
-        # Producer fire-and-forget (DLQ hatası için retry gerekmez)
-        self._dlq_producer.produce(
-            topic=settings.dlq_topic,
-            value=dlq_bytes,
-            key=str(original_msg.offset()).encode(),
-        )
-        self._dlq_producer.poll(0)  # Callback'leri çalıştır
-
-        dlq_messages_total.inc()
-        logger.warning(
-            f"DLQ'ya gönderildi: {settings.dlq_topic} | "
-            f"hata={error_type} | offset={original_msg.offset()}"
-        )
-
+    # ──────────────────────────────────────────────────────────────
+    # Shutdown
+    # ──────────────────────────────────────────────────────────────
     async def _shutdown(self) -> None:
-        """
-        Graceful shutdown: queue boşalana kadar bekle, sonra kapat.
-        SIGTERM geldiğinde çağrılır.
-        """
         logger.info("Graceful shutdown başlıyor...")
         self._running = False
 
-        # Queue boşalana kadar bekle (max 30 saniye)
         try:
-            await asyncio.wait_for(
-                self._wait_for_queue_empty(),
-                timeout=30.0
-            )
+            await asyncio.wait_for(self._wait_for_queue_empty(), timeout=30.0)
         except asyncio.TimeoutError:
             logger.warning("Queue 30 saniyede boşalmadı, zorla kapatılıyor")
 
-        # DLQ producer'ı flush et (bekleyen mesajlar gönderilsin)
         self._dlq_producer.flush(timeout=5)
-
-        # Kafka consumer'ı kapat
         self._consumer.close()
-
-        # Thread pool'u kapat
         self._executor.shutdown(wait=False)
-
         consumer_running.set(0)
         logger.info("Graceful shutdown tamamlandı")
 
     async def _wait_for_queue_empty(self) -> None:
-        """Queue boşalana kadar bekler."""
         while not self._queue.empty():
             await asyncio.sleep(0.1)
 
     def request_shutdown(self) -> None:
-        """Dışarıdan shutdown tetiklemek için (signal handler)."""
         logger.info("Shutdown istendi")
         self._running = False

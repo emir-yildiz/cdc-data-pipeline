@@ -23,6 +23,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Uygulama kodunu kopyala
 COPY . .
 
+COPY schemas/ ./schemas/
+
 # Port dışa aç
 EXPOSE 8000
 

@@ -23,6 +23,10 @@
     "value.converter": "io.confluent.connect.avro.AvroConverter",
     "value.converter.schema.registry.url": "http://schema-registry:8081",
 
+    "key.converter.schemas.enable": "false",
+    "value.converter.schemas.enable": "false",
+
+
     "snapshot.mode": "initial",
 
     "transforms": "unwrap",

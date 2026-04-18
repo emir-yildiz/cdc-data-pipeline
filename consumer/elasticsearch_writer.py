@@ -28,6 +28,7 @@ from metrics import messages_indexed_total, elasticsearch_batch_duration
 logger = logging.getLogger(__name__)
 
 
+
 class ElasticsearchWriter:
     """
     Elasticsearch'e async batch yazma yapan sınıf.

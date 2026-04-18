@@ -1,0 +1,87 @@
+{
+  "type": "record",
+  "name": "ProductEvent",
+  "namespace": "com.cdc.products",
+  "doc": "PostgreSQL products tablosundan gelen CDC event şeması. Debezium'un ExtractNewRecordState transform'u uygulandıktan sonraki (unwrapped) format.",
+  "fields": [
+    {
+      "name": "id",
+      "type": "int",
+      "doc": "Ürünün birincil anahtarı"
+    },
+    {
+      "name": "name",
+      "type": "string",
+      "doc": "Ürün adı"
+    },
+    {
+      "name": "description",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "Ürün açıklaması, opsiyonel olabilir"
+    },
+    {
+      "name": "price",
+      "type": {
+        "type": "bytes",
+        "logicalType": "decimal",
+        "precision": 10,
+        "scale": 2
+      },
+      "doc": "Ürün fiyatı, DECIMAL(10,2) olarak saklanır"
+    },
+    {
+      "name": "stock",
+      "type": "int",
+      "doc": "Stok miktarı"
+    },
+    {
+      "name": "category",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "Ürün kategorisi"
+    },
+    {
+      "name": "is_active",
+      "type": "boolean",
+      "default": true,
+      "doc": "Ürünün aktif olup olmadığı"
+    },
+    {
+      "name": "created_at",
+      "type": ["null", {
+        "type": "long",
+        "logicalType": "timestamp-micros"
+      }],
+      "default": null,
+      "doc": "Oluşturulma zamanı (microsecond epoch)"
+    },
+    {
+      "name": "updated_at",
+      "type": ["null", {
+        "type": "long",
+        "logicalType": "timestamp-micros"
+      }],
+      "default": null,
+      "doc": "Güncellenme zamanı (microsecond epoch)"
+    },
+    {
+      "name": "__op",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "Debezium operation: c=create, u=update, d=delete, r=read"
+    },
+    {
+      "name": "__table",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "Kaynak tablo adı"
+    },
+    {
+      "name": "__source_ts_ms",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "PostgreSQL'deki değişikliğin zamanı (ms epoch)"
+    }
+  ]
+}

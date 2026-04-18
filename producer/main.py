@@ -258,6 +258,19 @@ async def list_products(limit: int = 20, offset: int = 0) -> dict:
     }
 
 
+@app.get("/metrics")
+async def metrics():
+    if db_pool is None:
+        return {"active_connections": 0, "status": "not_initialized"}
+
+    # Pool'un o anki toplam boyutunu ve boşta bekleyen bağlantıları alabiliriz
+    return {
+        "current_pool_size": db_pool.get_size(),
+        "free_connections": db_pool.get_idle_size(),
+        "status": "ok"
+    }
+
+
 if __name__ == "__main__":
     uvicorn.run(
         app="main:app",
