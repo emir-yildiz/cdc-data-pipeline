@@ -1,8 +1,8 @@
 # 🔄 CDC Pipeline — PostgreSQL → Kafka (Avro) → Elasticsearch
 
-Python, Kafka ve Avro ile Change Data Capture (CDC) öğretici projesi.
+A tutorial project for Change Data Capture (CDC) using Python, Kafka, and Avro.
 
-## 🏗️ Mimari
+## 🏗️ Architecture
 
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
@@ -32,91 +32,91 @@ Python, Kafka ve Avro ile Change Data Capture (CDC) öğretici projesi.
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
-## 📂 Klasör Yapısı
+## 📂 Folder Structure
 
 ```
 cdc-project/
 │
-├── docker-compose.yml          # Tüm servisler burada tanımlı
+├── docker-compose.yml          # All services are defined here
 │
 ├── postgres/
-│   └── init.sql                # Tablo tanımları, test verisi, WAL ayarları
+│   └── init.sql                # Table definitions, test data, WAL settings
 │
 ├── debezium/
-│   └── connector-config.json   # PostgreSQL → Kafka connector ayarları
+│   └── connector-config.json   # PostgreSQL → Kafka connector settings
 │
 ├── schemas/
-│   ├── product_event.avsc      # Avro şeması: products CDC event'i
-│   └── dlq_event.avsc          # Avro şeması: Dead Letter Queue event'i
+│   ├── product_event.avsc      # Avro schema: products CDC event
+│   └── dlq_event.avsc          # Avro schema: Dead Letter Queue event
 │
-├── consumer/                   # 🐍 Python Kafka Consumer Servisi
-│   ├── main.py                 # FastAPI + lifespan yönetimi
-│   ├── kafka_consumer.py       # Ana consumer logic (asyncio)
-│   ├── avro_helper.py          # Schema Registry + Avro deserialize
-│   ├── elasticsearch_writer.py # Async bulk yazma
-│   ├── models.py               # Pydantic validasyon modelleri
-│   ├── metrics.py              # Prometheus metrikleri
-│   ├── config.py               # Environment variable konfigürasyonu
+├── consumer/                   # 🐍 Python Kafka Consumer Service
+│   ├── main.py                 # FastAPI + lifespan management
+│   ├── kafka_consumer.py       # Main consumer logic (asyncio)
+│   ├── avro_helper.py          # Schema Registry + Avro deserialization
+│   ├── elasticsearch_writer.py # Async bulk writing
+│   ├── models.py               # Pydantic validation models
+│   ├── metrics.py              # Prometheus metrics
+│   ├── config.py               # Environment variable configuration
 │   ├── requirements.txt
 │   └── Dockerfile
 │
-├── producer/                   # 🐍 Test Verisi Üretici Servisi
-│   ├── main.py                 # FastAPI + PostgreSQL async yazma
+├── producer/                   # 🐍 Test Data Producer Service
+│   ├── main.py                 # FastAPI + async PostgreSQL writes
 │   ├── config.py
 │   ├── requirements.txt
 │   └── Dockerfile
 │
 ├── monitoring/
 │   ├── prometheus/
-│   │   └── prometheus.yml      # Scrape konfigürasyonu
+│   │   └── prometheus.yml      # Scrape configuration
 │   └── grafana/
 │       └── provisioning/
 │           ├── datasources/    # Prometheus datasource
-│           └── dashboards/     # CDC dashboard (otomatik yükler)
+│           └── dashboards/     # CDC dashboard (auto-loaded)
 │
 └── scripts/
-    ├── setup.sh                # İlk kurulum scripti
-    └── test.sh                 # Uçtan uca test scripti
+    ├── setup.sh                # Initial setup script
+    └── test.sh                 # End-to-end test script
 ```
 
-## 🔑 Temel Kavramlar
+## 🔑 Key Concepts
 
-### CDC (Change Data Capture) Nedir?
-Veritabanındaki her değişikliği (INSERT/UPDATE/DELETE) gerçek zamanlı
-olarak yakalamak demektir. Debezium, PostgreSQL'in WAL (Write-Ahead Log)
-kayıtlarını okuyarak bu değişiklikleri Kafka'ya event olarak gönderir.
+### What is CDC (Change Data Capture)?
+It means capturing every change (INSERT/UPDATE/DELETE) in a database in real time.
+Debezium reads PostgreSQL's WAL (Write-Ahead Log) records and sends these changes
+to Kafka as events.
 
 ### Avro vs JSON
-| Özellik       | JSON          | Avro           |
+| Feature       | JSON          | Avro           |
 |---------------|---------------|----------------|
-| Boyut         | Büyük (~500B) | Küçük (~50B)   |
-| Şema          | Her mesajda   | Registry'de    |
-| Tip güvenliği | Zayıf         | Güçlü          |
-| Performans    | Yavaş parse   | Hızlı binary   |
+| Size          | Large (~500B) | Small (~50B)   |
+| Schema        | Per message   | In Registry    |
+| Type safety   | Weak          | Strong         |
+| Performance   | Slow parse    | Fast binary    |
 
-### Schema Registry Çalışma Prensibi
+### How Schema Registry Works
 ```
 Producer:
-  1. Şemayı Registry'ye kaydet → ID: 42
-  2. Mesajı Avro encode et
-  3. [0x00][42][avro_data] şeklinde gönder
+  1. Register schema in Registry → ID: 42
+  2. Avro-encode the message
+  3. Send as [0x00][42][avro_data]
 
 Consumer:
-  1. İlk 5 byte'ı oku → schema_id=42
-  2. Registry'den şema #42'yi çek (cache'le)
-  3. Avro decode et → Python dict
+  1. Read first 5 bytes → schema_id=42
+  2. Fetch schema #42 from Registry (cache it)
+  3. Avro decode → Python dict
 ```
 
-### Backpressure Nasıl Çalışır?
+### How Backpressure Works
 ```python
-# bounded queue oluştur
+# Create a bounded queue
 queue = asyncio.Queue(maxsize=100)
 
-# _poll_loop: Kafka okur, queue'ya koyar
-await queue.put(msg)  # queue dolunca BURASI BEKLER
+# _poll_loop: reads from Kafka, puts into queue
+await queue.put(msg)  # WAITS HERE when queue is full
 
-# _process_loop: queue'dan alır, ES'e yazar
-msg = await queue.get()  # mesaj yoksa BURASI BEKLER
+# _process_loop: gets from queue, writes to ES
+msg = await queue.get()  # WAITS HERE when no messages
 ```
 
 ### Manual Offset Commit
@@ -125,38 +125,38 @@ Kafka:  [msg1] [msg2] [msg3] [msg4]
                               ↑
                          committed offset
 
-Otomatik commit: msg3 işlenirken crash → msg3 kaybolur
-Manuel commit:   msg3 işlendikten SONRA commit → crash durumunda msg3'ten devam
+Auto commit:   crash while processing msg3 → msg3 is lost
+Manual commit: commit AFTER msg3 is processed → resume from msg3 on crash
 ```
 
-## 🚀 Hızlı Başlangıç
+## 🚀 Quick Start
 
 ```bash
-# 1. Tüm servisleri başlat
+# 1. Start all services
 docker compose up -d
 
-# 2. Servislerin hazır olmasını bekle (2-3 dakika)
+# 2. Wait for services to be ready (2-3 minutes)
 bash scripts/setup.sh
 
-# 3. CDC flow'unu test et
+# 3. Test the CDC flow
 bash scripts/test.sh
 ```
 
-## 🌐 Servis URL'leri
+## 🌐 Service URLs
 
-| Servis | URL | Açıklama |
-|--------|-----|----------|
+| Service | URL | Description |
+|---------|-----|-------------|
 | Producer API | http://localhost:8001/docs | Swagger UI |
 | Consumer API | http://localhost:8000/docs | Swagger UI |
 | Grafana | http://localhost:3000 | admin/admin |
-| Prometheus | http://localhost:9090 | Metrikler |
-| Elasticsearch | http://localhost:9200 | Veri deposu |
+| Prometheus | http://localhost:9090 | Metrics |
+| Elasticsearch | http://localhost:9200 | Data store |
 | Kafka Connect | http://localhost:8083 | Debezium |
-| Schema Registry | http://localhost:8081 | Avro şemalar |
+| Schema Registry | http://localhost:8081 | Avro schemas |
 
-## 🔍 Debezium Event Örneği
+## 🔍 Debezium Event Example
 
-PostgreSQL'de bir UPDATE yapıldığında Debezium şu event'i üretir:
+When an UPDATE is performed in PostgreSQL, Debezium produces the following event:
 
 ```json
 {
@@ -176,7 +176,7 @@ PostgreSQL'de bir UPDATE yapıldığında Debezium şu event'i üretir:
 }
 ```
 
-**ExtractNewRecordState transform sonrası (unwrapped):**
+**After ExtractNewRecordState transform (unwrapped):**
 ```json
 {
   "id": 1,
@@ -188,27 +188,27 @@ PostgreSQL'de bir UPDATE yapıldığında Debezium şu event'i üretir:
 }
 ```
 
-## 🐛 Hata Ayıklama
+## 🐛 Debugging
 
-### Logları görüntüle
+### View logs
 ```bash
-docker compose logs consumer -f     # Consumer logları
-docker compose logs debezium -f     # Debezium logları
-docker compose logs kafka -f        # Kafka logları
+docker compose logs consumer -f     # Consumer logs
+docker compose logs debezium -f     # Debezium logs
+docker compose logs kafka -f        # Kafka logs
 ```
 
-### Connector durumu
+### Connector status
 ```bash
 curl http://localhost:8083/connectors/cdc-postgres-connector/status | python3 -m json.tool
 ```
 
-### Kayıtlı Avro şemaları
+### View registered Avro schemas
 ```bash
 curl http://localhost:8081/subjects
 curl http://localhost:8081/subjects/cdc_db.public.products-value/versions/latest
 ```
 
-### Kafka topic mesajlarını gör
+### View Kafka topic messages
 ```bash
 docker exec cdc_kafka kafka-console-consumer \
     --bootstrap-server localhost:29092 \
@@ -217,7 +217,7 @@ docker exec cdc_kafka kafka-console-consumer \
     --max-messages 5
 ```
 
-### DLQ'yu kontrol et
+### Check the DLQ
 ```bash
 docker exec cdc_kafka kafka-console-consumer \
     --bootstrap-server localhost:29092 \
@@ -225,84 +225,84 @@ docker exec cdc_kafka kafka-console-consumer \
     --from-beginning
 ```
 
-### Elasticsearch'te arama
+### Search in Elasticsearch
 ```bash
-# Tüm ürünler
+# All products
 curl http://localhost:9200/products/_search?pretty
 
-# ID ile
+# By ID
 curl http://localhost:9200/products/_doc/1?pretty
 
-# Kategori filtresi
+# Filter by category
 curl -X POST http://localhost:9200/products/_search?pretty \
     -H "Content-Type: application/json" \
     -d '{"query": {"term": {"category": "electronics"}}}'
 ```
 
-## ❌ Sık Karşılaşılan Hatalar
+## ❌ Common Errors
 
-### 1. Debezium connector FAILED durumda
+### 1. Debezium connector in FAILED state
 ```bash
-# Nedeni göster
+# Show reason
 curl http://localhost:8083/connectors/cdc-postgres-connector/status
 
-# Çözüm: Connector'ı yeniden başlat
+# Solution: Restart the connector
 curl -X POST http://localhost:8083/connectors/cdc-postgres-connector/restart
 
-# PostgreSQL replication slot'unu sıfırla (gerekirse)
+# Reset PostgreSQL replication slot (if needed)
 docker exec cdc_postgres psql -U cdc_user -d cdc_db \
     -c "SELECT pg_drop_replication_slot('debezium_slot');"
 ```
 
-### 2. Consumer Elasticsearch'e yazamıyor
+### 2. Consumer cannot write to Elasticsearch
 ```bash
-# ES cluster sağlığını kontrol et
+# Check ES cluster health
 curl http://localhost:9200/_cluster/health?pretty
 
-# Index var mı?
+# Does the index exist?
 curl http://localhost:9200/_cat/indices?v
 ```
 
-### 3. Avro deserialization hatası
+### 3. Avro deserialization error
 ```bash
-# Schema Registry'yi kontrol et
+# Check Schema Registry
 curl http://localhost:8081/subjects
 
-# Consumer loglarında schema_id'yi bul
+# Find the schema_id in consumer logs
 docker compose logs consumer | grep "schema_id"
 ```
 
-### 4. Memory dolması / OOM
-Queue boyutunu küçültün:
+### 4. Memory full / OOM
+Reduce the queue size:
 ```yaml
 # docker-compose.yml
 environment:
-  QUEUE_MAX_SIZE: "50"    # 100'den 50'ye indir
-  BATCH_SIZE: "5"         # Batch boyutunu küçült
+  QUEUE_MAX_SIZE: "50"    # Reduce from 100 to 50
+  BATCH_SIZE: "5"         # Reduce batch size
 ```
 
-## 📊 Prometheus Sorguları (Grafana için)
+## 📊 Prometheus Queries (for Grafana)
 
 ```promql
-# İşleme hızı (mesaj/saniye)
+# Processing rate (messages/second)
 rate(cdc_messages_consumed_total[1m])
 
-# Elasticsearch p95 yazma süresi
+# Elasticsearch p95 write duration
 histogram_quantile(0.95, rate(cdc_elasticsearch_batch_duration_seconds_bucket[5m]))
 
-# Hata oranı
+# Error rate
 rate(cdc_messages_failed_total[5m])
 
-# Queue doluluk yüzdesi
+# Queue fill percentage
 cdc_queue_size / 100 * 100
 ```
 
-## 🧹 Temizlik
+## 🧹 Cleanup
 
 ```bash
-# Servisleri durdur
+# Stop services
 docker compose down
 
-# Verileri de sil
+# Also delete data
 docker compose down -v
 ```

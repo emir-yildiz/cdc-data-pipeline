@@ -144,7 +144,7 @@ class CDCConsumer:
     # ──────────────────────────────────────────────────────────────
     # FIX 1: Smart deserializer — JSON veya Avro otomatik algılar
     # ──────────────────────────────────────────────────────────────
-    def _smart_deserialize(self, raw: bytes, ctx: SerializationContext) -> dict:
+    def "_smart_deserialize"(self, raw: bytes, ctx: SerializationContext) -> dict:
         """
         Mesaj formatını magic byte'a göre otomatik algılar:
         - 0x00 (Confluent wire format) → Avro deserializer
